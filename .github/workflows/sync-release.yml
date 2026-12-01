@@ -1,4 +1,4 @@
-name: Sync P4can upstream Release
+name: Sync P4can upstream Release (Auto补缺失资产)
 on:
   workflow_dispatch:
   schedule:
@@ -27,38 +27,48 @@ jobs:
             TITLE=$(echo "$r" | jq -r '.name')
             DRAFT=$(echo "$r" | jq -r '.isDraft')
             PRE=$(echo "$r" | jq -r '.isPrerelease')
+            echo "-------- Processing $TAG --------"
 
+            # 上游完整release信息（API实时数据，含后追加固件）
+            UP_API=$(curl -s -H "Authorization: token $GH_TOKEN" "https://api.github.com/repos/$UPSTREAM/releases/tags/$TAG")
+            BODY=$(echo "$UP_API" | jq -r '.body')
+
+            # 判断本地是否已有这个release
             if gh release view "$TAG" -R "$TARGET" >/dev/null 2>&1; then
-              echo "✅ $TAG exists, skip"
-              continue
-            fi
-            echo "👉 Processing $TAG"
-
-            # ========== 这里换成API，拿到完整实时数据（含后上传的bin固件） ==========
-            API_RESULT=$(curl -s -H "Authorization: token $GH_TOKEN" "https://api.github.com/repos/$UPSTREAM/releases/tags/$TAG")
-            BODY=$(echo "$API_RESULT" | jq -r '.body')
-
-            ARGS=("$TAG" --title "$TITLE" --notes "$BODY")
-            if [ "$DRAFT" = "true" ]; then
-              ARGS+=("--draft")
-            fi
-            if [ "$PRE" = "true" ]; then
-              ARGS+=("--prerelease")
+              echo "✅ $TAG 已存在，开始对比资产，自动补缺失文件"
+              TARGET_API=$(curl -s -H "Authorization: token $GH_TOKEN" "https://api.github.com/repos/$TARGET/releases/tags/$TAG")
+              # 把本地已存在的文件名存入数组
+              LOCAL_ASSETS=$(echo "$TARGET_API" | jq -r '.assets[].name')
+            else
+              echo "👉 $TAG 不存在，新建release"
+              ARGS=("$TAG" --title "$TITLE" --notes "$BODY")
+              [ "$DRAFT" = "true" ] && ARGS+=("--draft")
+              [ "$PRE" = "true" ] && ARGS+=("--prerelease")
+              gh release create "${ARGS[@]}" -R "$TARGET"
+              LOCAL_ASSETS=""
             fi
 
-            gh release create "${ARGS[@]}" -R "$TARGET"
-
-            # 遍历API返回全部资产，用 browser_download_url （CLI的 .url 是api地址，不能直接下！这也是老代码隐患）
-            echo "$API_RESULT" | jq -c '.assets[]' | while read -r a; do
+            # 遍历上游所有资产
+            echo "$UP_API" | jq -c '.assets[]' | while read -r a; do
               NAME=$(echo "$a" | jq -r '.name')
-              URL=$(echo "$a" | jq -r '.browser_download_url')
-              if [ "$URL" = "null" ] || [ -z "$URL" ]; then
+              DL_URL=$(echo "$a" | jq -r '.browser_download_url')
+              if [ "$DL_URL" = "null" ] || [ -z "$DL_URL" ]; then
                 echo "⚠️ $NAME 无下载链接，跳过"
                 continue
               fi
-              echo "📥 Download $NAME from $URL"
-              curl -L -H "Authorization: token $GH_TOKEN" --retry 3 -o "$NAME" "$URL"
-              gh release upload "$TAG" "$NAME" -R "$TARGET"
+
+              # 判断本地是否已经有这个文件
+              if echo "$LOCAL_ASSETS" | grep -qx "$NAME"; then
+                echo "  ✔ $NAME 已存在，跳过"
+                continue
+              fi
+
+              echo "  📥 缺失文件：$NAME 开始下载并上传"
+              curl -L -H "Authorization: token $GH_TOKEN" --retry 3 -o "$NAME" "$DL_URL"
+              gh release upload "$TAG" "$NAME" -R "$TARGET" --clobber
               rm -f "$NAME"
+              echo "  ✅ $NAME 上传完成"
             done
+            echo "-------- $TAG 处理完毕 --------"
           done
+          echo "🎉 全部同步&补资产完成"
